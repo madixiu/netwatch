@@ -21,9 +21,9 @@ pub async fn replace_for_device(
 
 /// Replace only the VLANs that were read successfully this cycle.
 ///
-/// - Rows for VLANs no longer on the switch are removed, and so are rows without a VLAN.
 /// - Rows for `refreshed` VLANs are replaced by `rows`.
 /// - Rows for VLANs that failed this cycle are kept as they were.
+/// VLAN discovery can be incomplete, so absence from it is not proof of removal.
 ///
 /// A MAC is unique per device (primary key). A fresh entry for a MAC replaces any older
 /// row for that MAC, wherever it was kept from.
@@ -31,18 +31,9 @@ pub async fn replace_vlans(
     pool: &PgPool,
     device_id: i64,
     refreshed: &[i32],
-    discovered: &[i32],
     rows: &[(i64, String, i32)],
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-
-    sqlx::query(
-        "DELETE FROM mac_table WHERE device_id = $1 AND (vlan IS NULL OR NOT (vlan = ANY($2)))",
-    )
-    .bind(device_id)
-    .bind(discovered.to_vec())
-    .execute(&mut *tx)
-    .await?;
 
     sqlx::query("DELETE FROM mac_table WHERE device_id = $1 AND vlan = ANY($2)")
         .bind(device_id)

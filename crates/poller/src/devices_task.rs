@@ -20,7 +20,7 @@ use netwatch_core::{
     oid::Oid,
     snmp_value::SnmpValue,
 };
-use netwatch_profiles::{PollResponse, Profile};
+use netwatch_profiles::{PollRequest, PollResponse, Profile};
 use netwatch_snmp::SnmpClient;
 
 use crate::buffer::Buffer;
@@ -44,6 +44,53 @@ struct PollOutcome {
 }
 
 /// One poll cycle: request → SNMP get/walk → parse → buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Fast,
+    Traffic,
+    Detail,
+    Inventory,
+}
+
+const ALL_GROUPS: &[Group] = &[Group::Fast, Group::Traffic, Group::Detail, Group::Inventory];
+
+/// True when the OID is `root` or lies under it.
+fn under(oid: &Oid, root: &str) -> bool {
+    let text = oid.to_string();
+    text == root || text.starts_with(&format!("{root}."))
+}
+
+/// Which polling group an OID belongs to.
+fn group_of(oid: &Oid) -> Group {
+    if under(oid, "1.3.6.1.2.1.31.1.1.1.6") || under(oid, "1.3.6.1.2.1.31.1.1.1.10") {
+        return Group::Traffic;
+    }
+    if under(oid, "1.3.6.1.2.1.2.2.1.8")       // ifOperStatus
+        || under(oid, "1.3.6.1.4.1.9.9.109")    // Cisco CPU
+        || under(oid, "1.3.6.1.2.1.25.2.3")     // host memory
+    {
+        return Group::Fast;
+    }
+    if under(oid, "1.3.6.1.4.1.9.9.68")         // VLAN per port
+        || under(oid, "1.3.6.1.4.1.9.9.46")     // trunk state
+        || under(oid, "1.3.6.1.2.1.17")         // bridge / forwarding table
+        || under(oid, "1.3.6.1.2.1.4")          // IP forwarding flag
+        || under(oid, "1.3.6.1.2.1.1")          // system information
+    {
+        return Group::Inventory;
+    }
+    Group::Detail
+}
+
+/// Keep only the requests whose group is due.
+fn filter_request(mut req: PollRequest, due: &[Group]) -> PollRequest {
+    req.gets.retain(|oid| due.contains(&group_of(oid)));
+    req.walks.retain(|oid| due.contains(&group_of(oid)));
+    req.optional_walk_groups
+        .retain(|group| group.first().is_some_and(|oid| due.contains(&group_of(oid))));
+    req
+}
+
 async fn poll_once(
     device: &Device,
     profile: &dyn Profile,
@@ -51,7 +98,18 @@ async fn poll_once(
     metric_ids: &HashMap<String, i32>,
     state: &mut PollState,
 ) -> Result<PollOutcome> {
-    let req = profile.request(&state.interfaces);
+    poll_once_due(device, profile, client, metric_ids, state, ALL_GROUPS).await
+}
+
+async fn poll_once_due(
+    device: &Device,
+    profile: &dyn Profile,
+    client: &Arc<dyn SnmpClient>,
+    metric_ids: &HashMap<String, i32>,
+    state: &mut PollState,
+    due: &[Group],
+) -> Result<PollOutcome> {
+    let req = filter_request(profile.request(&state.interfaces), due);
     let mut values = Vec::new();
     let mut problems = 0;
     for oid in &req.gets {
@@ -97,7 +155,13 @@ async fn poll_once(
     let mut snmp_probe = None;
     let now = if has_counters {
         let started = tokio::time::Instant::now();
-        match client.get(&uptime_oid).await {
+        // One retry: a single timeout should not mark the whole device as failed.
+        let first = client.get(&uptime_oid).await;
+        let uptime_result = match first {
+            Ok(value) => Ok(value),
+            Err(_) => client.get(&uptime_oid).await,
+        };
+        match uptime_result {
             Ok((oid, SnmpValue::TimeTicks(value))) if oid == uptime_oid => {
                 uptime = Some(value);
                 snmp_probe = Some(("ok", Some(started.elapsed().as_secs_f64() * 1000.0), None));
@@ -284,16 +348,18 @@ pub async fn run(
     metric_ids: Arc<HashMap<String, i32>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let interval = Duration::from_secs(device.poll_interval_secs.max(1));
     let mut state = PollState {
         interfaces: Vec::new(),
         interface_ids: HashMap::new(),
         counters: CounterTracker::default(),
         buffer: Buffer::new(10_000, 500, Duration::from_secs(5)),
     };
-    let mut next_poll_at = tokio::time::Instant::now();
-    let mut next_discovery_at = next_poll_at;
-    let mut next_hardware_at = next_poll_at;
+    let start = tokio::time::Instant::now();
+    let mut next_fast_at = start;
+    let mut next_traffic_at = start;
+    let mut next_detail_at = start;
+    let mut inventory_pending = true;
+    let mut next_hardware_at = start;
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -312,10 +378,27 @@ pub async fn run(
                 return Ok(());
             }
             _ = ticker.tick() => {
-                if next_poll_at <= tokio::time::Instant::now() {
-                    let enabled: Option<bool> = sqlx::query_scalar("SELECT enabled FROM devices WHERE id = $1")
-                        .bind(device.id).fetch_optional(&pool).await?;
-                    if enabled != Some(true) {
+                let now = tokio::time::Instant::now();
+                if next_fast_at <= now || next_traffic_at <= now || next_detail_at <= now || inventory_pending {
+                    let row: Option<(bool, bool)> = match sqlx::query_as(
+                        "SELECT enabled, inventory_refresh_requested FROM devices WHERE id = $1",
+                    )
+                    .bind(device.id).fetch_optional(&pool).await {
+                        Ok(row) => row,
+                        Err(e) => {
+                            warn!(device = %device.name, error = %e, "device lookup failed; preserving buffered samples and retrying");
+                            continue;
+                        }
+                    };
+                    if let Some((true, true)) = row {
+                        inventory_pending = true;
+                        if let Err(e) = sqlx::query("UPDATE devices SET inventory_refresh_requested = false WHERE id = $1")
+                            .bind(device.id).execute(&pool).await {
+                            warn!(device = %device.name, error = %e, "failed to acknowledge inventory refresh; preserving buffered samples and retrying");
+                            continue;
+                        }
+                    }
+                    if !matches!(row, Some((true, _))) {
                         info!(device = %device.name, "device disabled or removed; stopping polling");
                         let mut conn = pool.acquire().await?;
                         if let Err(e) = state.buffer.flush_on_shutdown(&mut conn).await {
@@ -323,7 +406,13 @@ pub async fn run(
                         }
                         return Ok(());
                     }
-                    if next_discovery_at <= tokio::time::Instant::now() {
+                    let now = tokio::time::Instant::now();
+                    let mut due = Vec::new();
+                    if next_fast_at <= now { due.push(Group::Fast); }
+                    if next_traffic_at <= now { due.push(Group::Traffic); }
+                    if next_detail_at <= now { due.push(Group::Detail); }
+                    if inventory_pending { due.push(Group::Inventory); }
+                    if due.contains(&Group::Inventory) {
                         let discovered = async {
                             let snapshot = crate::interfaces::discover(client.as_ref()).await?;
                             let ids = netwatch_db::interfaces::reconcile(&pool, device.id, &snapshot).await?;
@@ -334,18 +423,17 @@ pub async fn run(
                                 state.counters.retain_interfaces(&ids.values().copied().collect());
                                 state.interfaces = snapshot;
                                 state.interface_ids = ids;
-                                next_discovery_at = tokio::time::Instant::now() + Duration::from_secs(300);
+                                inventory_pending = false;
                             }
                             Err(e) => {
-                                warn!(device = %device.name, error = %e, "interface discovery failed; retaining previous snapshot");
-                                next_discovery_at = tokio::time::Instant::now() + Duration::from_secs(300);
+                                warn!(device = %device.name, error = %e, "interface discovery failed; retrying on the next minute");
                             }
                         }
 
                     }
 
                     let started = tokio::time::Instant::now();
-                    let result = poll_once(&device, profile.as_ref(), &client, &metric_ids, &mut state).await;
+                    let result = poll_once_due(&device, profile.as_ref(), &client, &metric_ids, &mut state, &due).await;
                     let duration = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
                     if let Ok(PollOutcome { snmp_probe: Some((status, latency, detail)), .. }) = &result {
                         if let Err(e) = netwatch_db::probes::record(&pool, device.id, "snmp", status, *latency, *detail).await {
@@ -368,11 +456,14 @@ pub async fn run(
                         if let Err(e) = crate::hardware::collect(&pool, device.id, client.as_ref()).await {
                             warn!(device = %device.name, error = %e, "hardware health collection failed");
                         }
-                        next_hardware_at = tokio::time::Instant::now() + Duration::from_secs(300);
+                        next_hardware_at = tokio::time::Instant::now() + Duration::from_secs(60);
                     }
                     // Overrun rule: schedule the next poll from *now*, not from
                     // the previous scheduled time.
-                    next_poll_at = tokio::time::Instant::now() + interval;
+                    let done = tokio::time::Instant::now();
+                    if due.contains(&Group::Fast) { next_fast_at = done + Duration::from_secs(60); }
+                    if due.contains(&Group::Traffic) { next_traffic_at = done + Duration::from_secs(600); }
+                    if due.contains(&Group::Detail) { next_detail_at = done + Duration::from_secs(43_200); }
                 }
 
                 if state.buffer.should_flush() {

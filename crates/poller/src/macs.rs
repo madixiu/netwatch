@@ -1,6 +1,6 @@
 //! MAC addresses per switch port, read from every VLAN's bridge table.
 //!
-//! Runs every 5 minutes per device, separately from the 60-second poll.
+//! Runs every 15 minutes per device, separately from metric polling.
 //! Cisco keeps one bridge table (and bridge-port map) per VLAN, so each VLAN is read
 //! with its own SNMPv3 context (`vlan-<n>`) or `community@<n>` for SNMPv2c. Only learned entries are kept. The switch's own
 //! addresses and multicast/broadcast addresses are dropped.
@@ -35,10 +35,11 @@ const OID_IF_PHYS: &str = "1.3.6.1.2.1.2.2.1.6";
 const FDB_LEARNED: i64 = 3;
 /// dot1dBaseBridgeAddress.0: the bridge's own base address.
 const OID_BRIDGE_ADDR: &str = "1.3.6.1.2.1.17.1.1";
-/// dot1qTpFdbPort / dot1qTpFdbStatus: indexed by VLAN then the 6 MAC octets. Works in the
-/// default context on switches that do not need per-VLAN contexts.
+/// dot1qTpFdbPort / dot1qTpFdbStatus are indexed by FDB ID, not VLAN ID.
 const OID_QFDB_PORT: &str = "1.3.6.1.2.1.17.7.1.2.2.1.2";
 const OID_QFDB_STATUS: &str = "1.3.6.1.2.1.17.7.1.2.2.1.3";
+const OID_QVLAN_FDB: &str = "1.3.6.1.2.1.17.7.1.4.2.1.3";
+const OID_QVLAN_STATIC_NAME: &str = "1.3.6.1.2.1.17.7.1.4.3.1.1";
 
 /// Runs until shutdown, or until the device is disabled or removed.
 pub async fn run(
@@ -102,14 +103,38 @@ async fn collect_once(
         warn!(device_id, error = %e, "could not store device's own MAC addresses");
     }
 
-    let base_bridge_to_if = bridge_ports(&base).await.unwrap_or_default();
-    let qbridge = collect_qbridge(&base, &own, &base_bridge_to_if).await;
+    let base_bridge_to_if = bridge_ports(&base).await.unwrap_or_else(|e| {
+        warn!(device_id, error = %e, "default bridge port map unavailable");
+        HashMap::new()
+    });
+    let vlan_fdb = match vlan_fdb_ids(&base).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!(device_id, error = %e, "VLAN forwarding database mapping unavailable");
+            HashMap::new()
+        }
+    };
+    let qbridge = match collect_qbridge(&base, &own, &base_bridge_to_if, &vlan_fdb).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(device_id, error = %e, "Q-BRIDGE forwarding table unavailable");
+            Vec::new()
+        }
+    };
 
-    let mut vlans: Vec<u32> = walk(&base, OID_VM_VLAN)
-        .await
-        .unwrap_or_default()
+    let vm_vlans = walk(&base, OID_VM_VLAN).await.unwrap_or_else(|e| {
+        warn!(device_id, error = %e, "access port VLAN discovery unavailable");
+        Vec::new()
+    });
+    let static_vlans = walk(&base, OID_QVLAN_STATIC_NAME).await.unwrap_or_else(|e| {
+        warn!(device_id, error = %e, "static VLAN discovery unavailable");
+        Vec::new()
+    });
+    let mut vlans: Vec<u32> = vm_vlans
         .into_iter()
         .filter_map(|(_, value)| value.as_u64().map(|n| n as u32))
+        .chain(static_vlans.into_iter().filter_map(|(oid, _)| oid.last()))
+        .chain(vlan_fdb.keys().copied())
         .chain(qbridge.iter().map(|(_, vlan, _)| *vlan))
         .filter(|n| (1..=4094).contains(n) && !(1002..=1005).contains(n))
         .collect();
@@ -133,7 +158,7 @@ async fn collect_once(
     let mut rows: Vec<(i64, String, i32)> = Vec::new();
     let mut refreshed: Vec<i32> = Vec::new();
     for vlan in &vlans {
-        match collect_vlan(&addr, &creds, *vlan, &own, &if_to_id).await {
+        match collect_vlan(&addr, &creds, *vlan, &own, &if_to_id, &base_bridge_to_if).await {
             Ok(found) => {
                 info!(device_id, vlan = *vlan, macs = found.len(), "VLAN bridge table read");
                 refreshed.push(*vlan as i32);
@@ -154,20 +179,16 @@ async fn collect_once(
 
     for (if_index, vlan, mac) in qbridge {
         let Some(iface) = if_to_id.get(&if_index) else { continue };
-        if !refreshed.contains(&(vlan as i32)) {
-            refreshed.push(vlan as i32);
-        }
         if seen.insert(mac.clone()) {
             rows.push((*iface, mac, vlan as i32));
         }
     }
 
-    if refreshed.is_empty() {
+    if refreshed.is_empty() && rows.is_empty() {
         bail!("no VLAN could be read; keeping existing MAC rows");
     }
 
-    let discovered: Vec<i32> = vlans.iter().map(|v| *v as i32).collect();
-    mac_table::replace_vlans(pool, device_id, &refreshed, &discovered, &rows).await?;
+    mac_table::replace_vlans(pool, device_id, &refreshed, &rows).await?;
     Ok(Some(rows.len()))
 }
 
@@ -178,21 +199,38 @@ async fn collect_vlan(
     vlan: u32,
     own: &HashSet<String>,
     if_to_id: &HashMap<u32, i64>,
+    base_bridge_to_if: &HashMap<u32, u32>,
 ) -> Result<Vec<(i64, String)>> {
     let ctx = AsyncSnmpSession::open_in_context(addr, creds, &format!("vlan-{vlan}")).await?;
+    collect_vlan_table(&ctx, vlan, own, if_to_id, base_bridge_to_if).await
+}
 
-    // Bridge port numbers are per VLAN on Cisco, so the map must come from this context.
-    let bridge_to_if = bridge_ports(&ctx).await?;
+async fn collect_vlan_table<C: SnmpClient + ?Sized>(
+    ctx: &C,
+    vlan: u32,
+    own: &HashSet<String>,
+    if_to_id: &HashMap<u32, i64>,
+    base_bridge_to_if: &HashMap<u32, u32>,
+) -> Result<Vec<(i64, String)>> {
+    // Prefer VLAN-specific mappings; the default map fills missing entries.
+    let mut bridge_to_if = base_bridge_to_if.clone();
+    if let Ok(context_map) = bridge_ports(ctx).await {
+        bridge_to_if.extend(context_map);
+    }
+    let mut unmapped = 0usize;
 
-    let status: HashMap<String, i64> = walk(&ctx, OID_FDB_STATUS)
+    let status: HashMap<String, i64> = walk(ctx, OID_FDB_STATUS)
         .await?
         .into_iter()
         .filter_map(|(oid, value)| Some((mac_from_index(&oid)?, value.as_u64()? as i64)))
         .collect();
 
     let mut out = Vec::new();
-    for (oid, value) in walk(&ctx, OID_FDB_PORT).await? {
+    for (oid, value) in walk(ctx, OID_FDB_PORT).await? {
         let Some(mac) = mac_from_index(&oid) else { continue };
+        if !status.contains_key(&mac) {
+            bail!("missing forwarding status for MAC in VLAN {vlan}");
+        }
         if status.get(&mac) != Some(&FDB_LEARNED) {
             continue;
         }
@@ -200,9 +238,18 @@ async fn collect_vlan(
             continue;
         }
         let Some(bridge_port) = value.as_u64() else { continue };
-        let Some(if_index) = bridge_to_if.get(&(bridge_port as u32)) else { continue };
-        let Some(iface) = if_to_id.get(if_index) else { continue };
+        let Some(if_index) = bridge_to_if.get(&(bridge_port as u32)) else {
+            unmapped += 1;
+            continue;
+        };
+        let Some(iface) = if_to_id.get(if_index) else {
+            unmapped += 1;
+            continue;
+        };
         out.push((*iface, mac));
+    }
+    if unmapped > 0 {
+        bail!("{unmapped} MAC entries in VLAN {vlan} have no interface mapping");
     }
     Ok(out)
 }
@@ -215,17 +262,38 @@ async fn bridge_ports<C: SnmpClient + ?Sized>(client: &C) -> Result<HashMap<u32,
         .collect())
 }
 
-/// Learned entries from the Q-BRIDGE forwarding table as (ifIndex, vlan, mac). Best effort.
+/// Maps VLAN IDs to forwarding database IDs from the latest current-table row.
+async fn vlan_fdb_ids<C: SnmpClient + ?Sized>(client: &C) -> Result<HashMap<u32, u32>> {
+    let root = Oid::parse(OID_QVLAN_FDB).expect("static OID");
+    let mut latest = HashMap::<u32, (u32, u32)>::new();
+    for (oid, value) in walk(client, OID_QVLAN_FDB).await? {
+        if oid.0.len() != root.0.len() + 2 {
+            continue;
+        }
+        let time = oid.0[root.0.len()];
+        let vlan = oid.0[root.0.len() + 1];
+        let Some(fdb) = value.as_u64().and_then(|n| u32::try_from(n).ok()) else { continue };
+        if (1..=4094).contains(&vlan)
+            && latest.get(&vlan).is_none_or(|(old_time, _)| time > *old_time)
+        {
+            latest.insert(vlan, (time, fdb));
+        }
+    }
+    Ok(latest.into_iter().map(|(vlan, (_, fdb))| (vlan, fdb)).collect())
+}
+
+/// Learned entries from the Q-BRIDGE forwarding table as (ifIndex, vlan, mac).
 async fn collect_qbridge<C: SnmpClient + ?Sized>(
     client: &C,
     own: &HashSet<String>,
     bridge_to_if: &HashMap<u32, u32>,
-) -> Vec<(u32, u32, String)> {
+    vlan_fdb: &HashMap<u32, u32>,
+) -> Result<Vec<(u32, u32, String)>> {
     let key = |oid: &Oid| {
         let n = oid.0.len();
         (n >= 7).then(|| (oid.0[n - 7], mac_from_index(oid)))
     };
-    let Ok(status) = walk(client, OID_QFDB_STATUS).await else { return Vec::new() };
+    let status = walk(client, OID_QFDB_STATUS).await?;
     let status: HashMap<(u32, String), i64> = status
         .into_iter()
         .filter_map(|(oid, value)| {
@@ -233,12 +301,11 @@ async fn collect_qbridge<C: SnmpClient + ?Sized>(
             Some(((vlan, mac?), value.as_u64()? as i64))
         })
         .collect();
-    let Ok(ports) = walk(client, OID_QFDB_PORT).await else { return Vec::new() };
+    let ports = walk(client, OID_QFDB_PORT).await?;
     let mut out = Vec::new();
     for (oid, value) in ports {
-        let Some((vlan, Some(mac))) = key(&oid) else { continue };
-        if !(1..=4094).contains(&vlan)
-            || status.get(&(vlan, mac.clone())) != Some(&FDB_LEARNED)
+        let Some((fdb, Some(mac))) = key(&oid) else { continue };
+        if status.get(&(fdb, mac.clone())) != Some(&FDB_LEARNED)
             || own.contains(&mac)
             || is_multicast(&mac)
         {
@@ -246,10 +313,12 @@ async fn collect_qbridge<C: SnmpClient + ?Sized>(
         }
         let Some(port) = value.as_u64() else { continue };
         if let Some(if_index) = bridge_to_if.get(&(port as u32)) {
-            out.push((*if_index, vlan, mac));
+            for (&vlan, _) in vlan_fdb.iter().filter(|(_, id)| **id == fdb) {
+                out.push((*if_index, vlan, mac.clone()));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 async fn walk<C: SnmpClient + ?Sized>(client: &C, root: &str) -> Result<Vec<VarBind>> {
@@ -284,4 +353,57 @@ fn is_multicast(mac: &str) -> bool {
         .next()
         .and_then(|first| u8::from_str_radix(first, 16).ok())
         .is_some_and(|b| b & 1 == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netwatch_snmp::MockSnmpClient;
+
+    fn oid(value: &str) -> Oid {
+        Oid::parse(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn qbridge_maps_fdb_ids_to_vlans_including_access_ports() {
+        let client = MockSnmpClient {
+            scalars: HashMap::new(),
+            tables: vec![
+                (oid(OID_QVLAN_FDB), vec![
+                    (oid(&format!("{OID_QVLAN_FDB}.1.20")), SnmpValue::Integer(50)),
+                    (oid(&format!("{OID_QVLAN_FDB}.2.20")), SnmpValue::Integer(100)),
+                    (oid(&format!("{OID_QVLAN_FDB}.2.30")), SnmpValue::Integer(200)),
+                ]),
+                (oid(OID_QFDB_STATUS), vec![
+                    (oid(&format!("{OID_QFDB_STATUS}.100.0.17.34.51.68.85")), SnmpValue::Integer(3)),
+                    (oid(&format!("{OID_QFDB_STATUS}.200.0.17.34.51.68.102")), SnmpValue::Integer(3)),
+                ]),
+                (oid(OID_QFDB_PORT), vec![
+                    (oid(&format!("{OID_QFDB_PORT}.100.0.17.34.51.68.85")), SnmpValue::Integer(7)),
+                    (oid(&format!("{OID_QFDB_PORT}.200.0.17.34.51.68.102")), SnmpValue::Integer(8)),
+                ]),
+            ],
+        };
+        let ids = vlan_fdb_ids(&client).await.unwrap();
+        let entries = collect_qbridge(&client, &HashSet::new(), &HashMap::from([(7, 107), (8, 108)]), &ids).await.unwrap();
+        assert!(entries.contains(&(107, 20, "00:11:22:33:44:55".into())));
+        assert!(entries.contains(&(108, 30, "00:11:22:33:44:66".into())));
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn vlan_context_map_takes_precedence_and_unmapped_ports_fail() {
+        let client = MockSnmpClient {
+            scalars: HashMap::new(),
+            tables: vec![
+                (oid(OID_BASE_PORT), vec![(oid(&format!("{OID_BASE_PORT}.7")), SnmpValue::Integer(107))]),
+                (oid(OID_FDB_STATUS), vec![(oid(&format!("{OID_FDB_STATUS}.0.17.34.51.68.85")), SnmpValue::Integer(3))]),
+                (oid(OID_FDB_PORT), vec![(oid(&format!("{OID_FDB_PORT}.0.17.34.51.68.85")), SnmpValue::Integer(7))]),
+            ],
+        };
+        let base = HashMap::from([(7, 999)]);
+        let entries = collect_vlan_table(&client, 20, &HashSet::new(), &HashMap::from([(107, 42)]), &base).await.unwrap();
+        assert_eq!(entries, vec![(42, "00:11:22:33:44:55".into())]);
+        assert!(collect_vlan_table(&client, 20, &HashSet::new(), &HashMap::new(), &base).await.is_err());
+    }
 }

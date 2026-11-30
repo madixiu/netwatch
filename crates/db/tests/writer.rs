@@ -142,3 +142,33 @@ async fn interface_reconciliation_preserves_identity_and_history() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn mac_refresh_preserves_unread_vlans_and_rolls_back_on_insert_failure() {
+    let pool = pool().await;
+    let device: i64 = sqlx::query_scalar(
+        "INSERT INTO devices (name, mgmt_ip, vendor, profile, snmp_version)
+         VALUES ('mac-test', '192.0.2.124', 'test', 'fake', 2) RETURNING id",
+    ).fetch_one(&pool).await.unwrap();
+    let ports = netwatch_db::interfaces::reconcile(&pool, device, &[InterfaceRef {
+        if_index: 1, name: "port".into(), speed_bps: None,
+    }]).await.unwrap();
+    let iface = ports[&1];
+    let old = vec![(iface, "00:11:22:33:44:55".to_string(), 20),
+                   (iface, "00:11:22:33:44:66".to_string(), 30)];
+    netwatch_db::mac_table::replace_for_device(&pool, device, &old).await.unwrap();
+    let fresh = vec![(iface, "00:11:22:33:44:77".to_string(), 20)];
+    netwatch_db::mac_table::replace_vlans(&pool, device, &[20], &fresh).await.unwrap();
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT mac, vlan FROM mac_table WHERE device_id = $1 ORDER BY mac",
+    ).bind(device).fetch_all(&pool).await.unwrap();
+    assert_eq!(rows, vec![("00:11:22:33:44:66".into(), 30), ("00:11:22:33:44:77".into(), 20)]);
+    let invalid = vec![(-1, "00:11:22:33:44:88".to_string(), 20)];
+    assert!(netwatch_db::mac_table::replace_vlans(&pool, device, &[20], &invalid).await.is_err());
+    let after: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT mac, vlan FROM mac_table WHERE device_id = $1 ORDER BY mac",
+    ).bind(device).fetch_all(&pool).await.unwrap();
+    assert_eq!(after, rows);
+    sqlx::query("DELETE FROM devices WHERE id = $1").bind(device).execute(&pool).await.unwrap();
+}

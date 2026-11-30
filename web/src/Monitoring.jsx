@@ -598,6 +598,19 @@ export default function Monitoring({ token, onExpired, request }) {
                       <h2 className="mt-1 text-base font-semibold">
                         {detail.device.name}
                       </h2>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await request(`/api/devices/${detail.device.id}/inventory-refresh`, { method: "POST", token });
+                          } catch (err) {
+                            if (err.status === 401) onExpired();
+                          }
+                        }}
+                        className="mt-2 border border-slate-600 px-3 py-1 text-xs hover:bg-slate-800"
+                      >
+                        Refresh inventory
+                      </button>
                       <p className="mt-1 text-xs text-slate-400">
                         {detail.device.mgmt_ip} · {detail.device.vendor} ·{" "}
                         {detail.device.profile}

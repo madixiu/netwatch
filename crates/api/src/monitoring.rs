@@ -462,3 +462,17 @@ pub async fn interface_macs(
     .await?;
     Ok(Json(rows))
 }
+
+pub async fn request_inventory_refresh(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let result = sqlx::query("UPDATE devices SET inventory_refresh_requested = true WHERE id = $1")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Ok(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::ACCEPTED)
+}

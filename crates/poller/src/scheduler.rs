@@ -38,6 +38,8 @@ pub async fn run(
     let mut active = HashSet::new();
     let mut icmp_tasks: JoinSet<(i64, Result<()>)> = JoinSet::new();
     let mut icmp_active = HashSet::new();
+    let mut mac_tasks: JoinSet<i64> = JoinSet::new();
+    let mut mac_active = HashSet::new();
     let icmp_limit = Arc::new(Semaphore::new(4));
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
 
@@ -65,6 +67,12 @@ pub async fn run(
                         icmp_active.remove(&id);
                         if let Err(e) = result { error!(device_id = id, error = %e, "ICMP task failed"); }
                     }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Some(result) = mac_tasks.join_next(), if !mac_tasks.is_empty() => {
+                match result {
+                    Ok(id) => { mac_active.remove(&id); }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -96,14 +104,16 @@ pub async fn run(
                                     let ids = metric_ids.clone();
                                     let rx = shutdown.clone();
                                     active.insert(id);
-                                    let mac_rx = shutdown.clone();
-                                    tokio::spawn(crate::macs::run(
-                                        pool.clone(),
-                                        device.id,
-                                        device.mgmt_ip.clone(),
-                                        key.clone(),
-                                        mac_rx,
-                                    ));
+                                    if mac_active.insert(id) {
+                                        let mac_rx = shutdown.clone();
+                                        let mac_pool = pool.clone();
+                                        let mac_ip = device.mgmt_ip.clone();
+                                        let mac_key = key.clone();
+                                        mac_tasks.spawn(async move {
+                                            crate::macs::run(mac_pool, id, mac_ip, mac_key, mac_rx).await;
+                                            id
+                                        });
+                                    }
                                     tasks.spawn(async move {
                                         (id, crate::devices_task::run(p, device, profile, client, ids, rx).await)
                                     });
@@ -143,6 +153,11 @@ pub async fn run(
                 error!(device_id = id, error = %e, "ICMP task failed during shutdown")
             }
             Err(e) => error!(error = %e, "ICMP task panicked during shutdown"),
+        }
+    }
+    while let Some(result) = mac_tasks.join_next().await {
+        if let Err(e) = result {
+            error!(error = %e, "MAC task failed during shutdown");
         }
     }
     Ok(())

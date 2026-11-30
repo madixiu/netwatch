@@ -281,7 +281,7 @@ pub async fn collect(pool: &PgPool, device_id: i64, client: &dyn SnmpClient) -> 
     let found = components(&columns);
     let readable = class_ok || env_ok;
     let status = if !readable {
-        "error"
+        "unavailable"
     } else if found.is_empty() {
         "unavailable"
     } else if failed.is_empty() {

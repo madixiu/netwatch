@@ -55,6 +55,7 @@ pub fn router(state: AppState, web_root: PathBuf) -> Router {
         .route("/api/metrics/resources", get(monitoring::resources))
         .route("/api/status", get(monitoring::status))
         .route("/api/overview", get(monitoring::overview))
+        .route("/api/macs", get(monitoring::interface_macs))
         .route(
             "/api/credential-profiles",
             get(scans::list_profiles).post(scans::create_profile),

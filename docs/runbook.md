@@ -87,6 +87,13 @@ also mean authentication failure.
 Probe history is retained for 90 days; the dashboard shows the latest result
 and marks old results stale.
 
+MAC addresses are collected approximately every 15 minutes. Cisco VLAN
+contexts require SNMP access to each VLAN; Q-BRIDGE discovery also requires
+access to the VLAN-to-forwarding-database mapping and bridge-port tables.
+Check poller warnings for missing mappings or failed VLAN reads. Failed or
+undiscovered VLANs retain their previous rows, so those rows can be stale.
+The current schema stores only one interface and VLAN per MAC on a device.
+
 Hardware inventory is refreshed approximately every five minutes using
 standard ENTITY-MIB, ENTITY-SENSOR-MIB, and ENTITY-STATE-MIB only. It displays
 temperature sensors and fan/power operational states when exposed by the
@@ -100,6 +107,7 @@ recent buckets are recomputed for late data. Raw data is retained for at least
 14 days, minute rollups for at least 90 days, and hourly rollups for at least
 400 days. Retention pauses or keeps extra history when the next rollup watermark
 has not progressed far enough. Daily rollups are not automatically deleted.
+Poll-status history is also not automatically deleted; monitor database growth.
 Writes later than the two-bucket lookback are not backfilled automatically.
 The poller logs a warning when a buffered batch is more than two minutes old;
 inspect historical rollups after delayed writes. This is a conservative warning,
