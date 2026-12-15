@@ -133,6 +133,18 @@ Set `NETWATCH_SCAN_ALLOW` to the ranges you are permitted to scan, for example `
 
 ## 8. Apply migrations and create an admin account
 
+**Upgrade warning:** The poller applies migrations automatically at startup.
+The raw-sample BRIN index migration builds indexes on all existing partitions
+and can block writes until it completes. On a large database, schedule a
+maintenance window and test the duration on a restored copy first. Other new
+time indexes build concurrently, but may still take substantial time and I/O.
+If a concurrent index build is interrupted, have a PostgreSQL administrator
+inspect and remove any failed index before retrying the migration.
+
+The upgraded poller also deletes poll-status records older than 90 days and
+daily rollups older than 400 days, in batches. Back up the database before
+starting it if that history is needed.
+
 Run the migration tool once. It applies every migration in order and does nothing if the database is current:
 
 ```sh

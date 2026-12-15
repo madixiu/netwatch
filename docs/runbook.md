@@ -90,24 +90,29 @@ and marks old results stale.
 MAC addresses are collected approximately every 15 minutes. Cisco VLAN
 contexts require SNMP access to each VLAN; Q-BRIDGE discovery also requires
 access to the VLAN-to-forwarding-database mapping and bridge-port tables.
-Check poller warnings for missing mappings or failed VLAN reads. Failed or
-undiscovered VLANs retain their previous rows, so those rows can be stale.
-The current schema stores only one interface and VLAN per MAC on a device.
+MAC walks share the global SNMP limit and are serialized with metric polling
+for the same device. Check poller warnings for missing mappings or failed VLAN
+reads. Incomplete or empty VLAN tables retain previous rows while mapped
+entries are updated, so retained rows can be stale. The same MAC can be stored
+once per VLAN on a device.
 
-Hardware inventory is refreshed approximately every five minutes using
-standard ENTITY-MIB, ENTITY-SENSOR-MIB, and ENTITY-STATE-MIB only. It displays
+Hardware inventory is refreshed approximately every minute using standard
+ENTITY-MIB, ENTITY-SENSOR-MIB, ENTITY-STATE-MIB and selected Cisco MIBs. It displays
 temperature sensors and fan/power operational states when exposed by the
 device. Sensor "ok" means the reading is obtainable, not that temperature is
-within a safe threshold. Vendor-specific hardware MIBs are not implemented;
-hardware data is a current snapshot, not historical time series. These new
+within a safe threshold. Hardware data is a current snapshot, not historical
+time series. These
 readings have not been validated on physical hardware.
 
 Minute, hourly, and daily rollups are built from closed buckets; the two most
 recent buckets are recomputed for late data. Raw data is retained for at least
 14 days, minute rollups for at least 90 days, and hourly rollups for at least
 400 days. Retention pauses or keeps extra history when the next rollup watermark
-has not progressed far enough. Daily rollups are not automatically deleted.
-Poll-status history is also not automatically deleted; monitor database growth.
+has not progressed far enough. Daily rollups are retained for 400 days and
+poll-status history for 90 days. Their cleanup runs every five minutes in bounded batches,
+so existing excess history may take time to remove. Minute rollups run every
+30 seconds; hourly and daily rollups run every five minutes and one hour,
+respectively, so late corrections can take that long to appear.
 Writes later than the two-bucket lookback are not backfilled automatically.
 The poller logs a warning when a buffered batch is more than two minutes old;
 inspect historical rollups after delayed writes. This is a conservative warning,
@@ -117,8 +122,8 @@ hours), hourly (up to 60 days), or daily rollups. Rollup queries exclude partial
 boundary buckets, and the dashboard shows the processing watermark.
 
 The poller refreshes interface inventory at startup and every five minutes.
-If discovery fails, it retries after 30 seconds or at the next poll, whichever
-is later, and retains its previous snapshot. Until an interface is discovered,
+If discovery fails, it retries after one minute and retains its previous
+snapshot. Until an interface is discovered,
 its samples are skipped. Existing samples written before interface discovery was
 implemented may contain raw ifIndex values rather than interface row IDs.
 Existing interface samples without verified mapping provenance are preserved

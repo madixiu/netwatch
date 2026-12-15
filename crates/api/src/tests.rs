@@ -84,6 +84,11 @@ async fn monitoring_endpoints_require_auth_and_report_rates_and_status() {
                 kind: MetricKind::Gauge,
             },
             MetricDef {
+                name: "if_vlan",
+                unit: "vlan",
+                kind: MetricKind::Gauge,
+            },
+            MetricDef {
                 name: "if_in_util_pct",
                 unit: "%",
                 kind: MetricKind::Gauge,
@@ -123,6 +128,17 @@ async fn monitoring_endpoints_require_auth_and_report_rates_and_status() {
             interface_id: interface,
             ts: now - Duration::minutes(1),
             value: 2.0,
+            delta: None,
+            dt_seconds: None,
+            counter_reset: false,
+            mapping_verified: true,
+        },
+        SampleRow {
+            device_id: device,
+            metric_id: ids["if_vlan"],
+            interface_id: interface,
+            ts: now - Duration::minutes(1),
+            value: 20.0,
             delta: None,
             dt_seconds: None,
             counter_reset: false,
@@ -206,6 +222,19 @@ async fn monitoring_endpoints_require_auth_and_report_rates_and_status() {
     assert!(detail["interfaces"][1]["removed_at"].is_string());
     assert_eq!(detail["probes"][0]["latency_ms"], 0.5);
     assert_eq!(detail["components"][0]["value"], 25.5);
+    let (status, ports) = call(
+        &app,
+        "GET",
+        &format!("/api/devices/{device}/port-states"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ports}");
+    assert_eq!(ports.as_array().unwrap().len(), 1);
+    assert_eq!(ports[0]["interface_id"], interface);
+    assert_eq!(ports[0]["oper"], 2.0);
+    assert_eq!(ports[0]["vlan"], 20.0);
     let fmt = |t: chrono::DateTime<Utc>| {
         t.to_rfc3339_opts(SecondsFormat::Secs, true)
             .replace(':', "%3A")

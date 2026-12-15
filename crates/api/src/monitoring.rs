@@ -135,6 +135,53 @@ pub async fn device_detail(
         components,
     }))
 }
+
+#[derive(sqlx::FromRow, Serialize)]
+pub struct PortState {
+    interface_id: i64,
+    oper: Option<f64>,
+    admin: Option<f64>,
+    vlan: Option<f64>,
+    trunk: Option<f64>,
+    observed: Option<DateTime<Utc>>,
+}
+
+pub async fn port_states(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<PortState>>, ApiError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    if !exists {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "device not found"));
+    }
+    let states = sqlx::query_as::<_, PortState>(
+        "WITH latest AS (
+             SELECT DISTINCT ON (s.interface_id, s.metric_id)
+                    s.interface_id, m.name, s.value, s.ts
+             FROM raw_samples s
+             JOIN metrics_catalog m ON m.id = s.metric_id
+             JOIN interfaces i ON i.id = s.interface_id AND i.device_id = s.device_id
+             WHERE s.device_id = $1 AND i.removed_at IS NULL AND s.mapping_verified
+               AND s.ts > now() - interval '30 minutes' AND s.ts <= now()
+               AND m.name IN ('if_oper_status', 'if_admin_status', 'if_vlan', 'if_trunk')
+             ORDER BY s.interface_id, s.metric_id, s.ts DESC
+         )
+         SELECT interface_id,
+                max(value) FILTER (WHERE name = 'if_oper_status') AS oper,
+                max(value) FILTER (WHERE name = 'if_admin_status') AS admin,
+                max(value) FILTER (WHERE name = 'if_vlan') AS vlan,
+                max(value) FILTER (WHERE name = 'if_trunk') AS trunk,
+                max(ts) FILTER (WHERE name = 'if_oper_status') AS observed
+         FROM latest GROUP BY interface_id",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(states))
+}
  
 #[derive(Deserialize)]
 pub struct RangeQuery {

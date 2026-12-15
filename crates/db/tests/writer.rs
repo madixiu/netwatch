@@ -151,9 +151,10 @@ async fn mac_refresh_preserves_unread_vlans_and_rolls_back_on_insert_failure() {
         "INSERT INTO devices (name, mgmt_ip, vendor, profile, snmp_version)
          VALUES ('mac-test', '192.0.2.124', 'test', 'fake', 2) RETURNING id",
     ).fetch_one(&pool).await.unwrap();
-    let ports = netwatch_db::interfaces::reconcile(&pool, device, &[InterfaceRef {
-        if_index: 1, name: "port".into(), speed_bps: None,
-    }]).await.unwrap();
+    let ports = netwatch_db::interfaces::reconcile(&pool, device, &[
+        InterfaceRef { if_index: 1, name: "port".into(), speed_bps: None },
+        InterfaceRef { if_index: 2, name: "other port".into(), speed_bps: None },
+    ]).await.unwrap();
     let iface = ports[&1];
     let old = vec![(iface, "00:11:22:33:44:55".to_string(), 20),
                    (iface, "00:11:22:33:44:66".to_string(), 30)];
@@ -164,10 +165,27 @@ async fn mac_refresh_preserves_unread_vlans_and_rolls_back_on_insert_failure() {
         "SELECT mac, vlan FROM mac_table WHERE device_id = $1 ORDER BY mac",
     ).bind(device).fetch_all(&pool).await.unwrap();
     assert_eq!(rows, vec![("00:11:22:33:44:66".into(), 30), ("00:11:22:33:44:77".into(), 20)]);
+    let shared = vec![
+        (iface, "00:11:22:33:44:77".to_string(), 30),
+        (ports[&2], "00:11:22:33:44:77".to_string(), 20),
+        (iface, "00:11:22:33:44:88".to_string(), 20),
+    ];
+    netwatch_db::mac_table::replace_vlans(&pool, device, &[], &shared).await.unwrap();
+    let shared_vlans: Vec<i32> = sqlx::query_scalar(
+        "SELECT vlan FROM mac_table WHERE device_id = $1 AND mac = '00:11:22:33:44:77' ORDER BY vlan",
+    ).bind(device).fetch_all(&pool).await.unwrap();
+    assert_eq!(shared_vlans, vec![20, 30]);
+    let locations: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT vlan, interface_id FROM mac_table WHERE device_id = $1 AND mac = '00:11:22:33:44:77' ORDER BY vlan",
+    ).bind(device).fetch_all(&pool).await.unwrap();
+    assert_eq!(locations, vec![(20, ports[&2]), (30, iface)]);
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT mac, vlan FROM mac_table WHERE device_id = $1 ORDER BY mac, vlan",
+    ).bind(device).fetch_all(&pool).await.unwrap();
     let invalid = vec![(-1, "00:11:22:33:44:88".to_string(), 20)];
     assert!(netwatch_db::mac_table::replace_vlans(&pool, device, &[20], &invalid).await.is_err());
     let after: Vec<(String, i32)> = sqlx::query_as(
-        "SELECT mac, vlan FROM mac_table WHERE device_id = $1 ORDER BY mac",
+        "SELECT mac, vlan FROM mac_table WHERE device_id = $1 ORDER BY mac, vlan",
     ).bind(device).fetch_all(&pool).await.unwrap();
     assert_eq!(after, rows);
     sqlx::query("DELETE FROM devices WHERE id = $1").bind(device).execute(&pool).await.unwrap();

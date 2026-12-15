@@ -25,8 +25,7 @@ pub async fn replace_for_device(
 /// - Rows for VLANs that failed this cycle are kept as they were.
 /// VLAN discovery can be incomplete, so absence from it is not proof of removal.
 ///
-/// A MAC is unique per device (primary key). A fresh entry for a MAC replaces any older
-/// row for that MAC, wherever it was kept from.
+/// A fresh entry replaces an older entry for the same device, VLAN, and MAC.
 pub async fn replace_vlans(
     pool: &PgPool,
     device_id: i64,
@@ -42,7 +41,7 @@ pub async fn replace_vlans(
         .await?;
 
     let macs: Vec<String> = rows.iter().map(|(_, mac, _)| mac.clone()).collect();
-    sqlx::query("DELETE FROM mac_table WHERE device_id = $1 AND mac = ANY($2)")
+    sqlx::query("DELETE FROM mac_table WHERE device_id = $1 AND vlan IS NULL AND mac = ANY($2)")
         .bind(device_id)
         .bind(macs)
         .execute(&mut *tx)
@@ -61,7 +60,7 @@ async fn insert_rows(
     let mut seen = HashSet::new();
     let unique: Vec<&(i64, String, i32)> = rows
         .iter()
-        .filter(|(_, mac, _)| seen.insert(mac.clone()))
+        .filter(|(_, mac, vlan)| seen.insert((mac.clone(), *vlan)))
         .collect();
 
     for chunk in unique.chunks(500) {
@@ -75,6 +74,7 @@ async fn insert_rows(
                 .push_bind(*vlan)
                 .push("now()");
         });
+        query.push(" ON CONFLICT (device_id, vlan, mac) DO UPDATE SET interface_id = EXCLUDED.interface_id, last_seen = EXCLUDED.last_seen");
         query.build().execute(&mut **tx).await?;
     }
     Ok(())

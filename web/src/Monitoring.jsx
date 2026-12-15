@@ -60,46 +60,6 @@ const PORT_FILTERS = [
   { key: "nodata", label: "No data" },
 ];
 
-function latestPoint(data, key) {
-  const points = (data?.points || []).filter(
-    (point) =>
-      point.metric === key &&
-      point.value != null &&
-      Number.isFinite(point.value),
-  );
-  return points.length ? points[points.length - 1] : null;
-}
-
-async function loadPortStates(ids, range, request, token) {
-  const result = {};
-  const queue = [...ids];
-  const worker = async () => {
-    while (queue.length) {
-      const id = queue.shift();
-      try {
-        const data = await request(
-          `/api/metrics/interface-health?${range}&interface=${encodeURIComponent(id)}`,
-          { token },
-        );
-        const oper = latestPoint(data, "if_oper_status");
-        const admin = latestPoint(data, "if_admin_status");
-        result[id] = {
-          oper: oper?.value,
-          admin: admin?.value,
-          observed: oper?.ts,
-          vlan: latestPoint(data, "if_vlan")?.value,
-          trunk: latestPoint(data, "if_trunk")?.value,
-        };
-      } catch (err) {
-        if (err.status === 401) throw err;
-        result[id] = {};
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: 6 }, worker));
-  return result;
-}
-
 function probeInfo(probes, protocol, interval) {
   const probe = probes.find((item) => item.protocol === protocol);
   if (!probe) return "Not checked";
@@ -228,6 +188,7 @@ export default function Monitoring({ token, onExpired, request }) {
   const [deviceSearch, setDeviceSearch] = useState("");
   const [deviceSort, setDeviceSort] = useState("name");
   const [macs, setMacs] = useState(null);
+  const [macError, setMacError] = useState("");
   const [detail, setDetail] = useState(null);
   const [interfaceId, setInterfaceId] = useState("");
   const [hours, setHours] = useState(1);
@@ -241,6 +202,7 @@ export default function Monitoring({ token, onExpired, request }) {
   const [loaded, setLoaded] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [portStates, setPortStates] = useState({});
+  const [portError, setPortError] = useState("");
   const [portFilter, setPortFilter] = useState("all");
   const [portSearch, setPortSearch] = useState("");
 
@@ -309,12 +271,13 @@ export default function Monitoring({ token, onExpired, request }) {
     }
     let active = true;
     setMacs(null);
+    setMacError("");
     request(`/api/macs?device=${encodeURIComponent(deviceId)}&interface=${encodeURIComponent(interfaceId)}`, { token })
       .then((rows) => { if (active) setMacs(rows); })
       .catch((err) => {
         if (!active) return;
         if (err.status === 401) onExpired();
-        else setMacs([]);
+        else setMacError(err.message);
       });
     return () => { active = false; };
   }, [deviceId, interfaceId, token, onExpired, request, refresh]);
@@ -322,18 +285,18 @@ export default function Monitoring({ token, onExpired, request }) {
   useEffect(() => {
     if (!deviceId || !detail || String(detail.device.id) !== deviceId) return;
     let active = true;
-    const to = new Date();
-    const from = new Date(to.getTime() - 30 * 60000);
-    const range = `device=${encodeURIComponent(deviceId)}&from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`;
-    const ids = detail.interfaces
-      .filter((item) => !item.removed_at)
-      .map((item) => item.id);
-    loadPortStates(ids, range, request, token)
+    setPortError("");
+    request(`/api/devices/${encodeURIComponent(deviceId)}/port-states`, { token })
       .then((states) => {
-        if (active) setPortStates(states);
+        if (active) {
+          setPortStates(Object.fromEntries(states.map((state) => [state.interface_id, state])));
+          setPortError("");
+        }
       })
       .catch((err) => {
-        if (active && err.status === 401) onExpired();
+        if (!active) return;
+        if (err.status === 401) onExpired();
+        else setPortError(err.message);
       });
     return () => {
       active = false;
@@ -677,6 +640,7 @@ export default function Monitoring({ token, onExpired, request }) {
                       Status from the last 30 minutes. Click a port to see its
                       traffic, errors and history.
                     </p>
+                    {portError && <p className="mt-2 text-xs text-rose-400">Port states unavailable: {portError}</p>}
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       {PORT_FILTERS.map((item) => (
                         <button
@@ -777,8 +741,10 @@ export default function Monitoring({ token, onExpired, request }) {
               <section className="card">
                 <p className="eyebrow">MAC addresses</p>
                 <h2 className="mt-2 text-sm font-semibold">Devices seen on this port</h2>
-                <p className="mt-1 text-[10px] leading-4 text-slate-400">Learned from each VLAN on the switch. Refreshed every 5 minutes.</p>
-                {macs === null ? (
+                <p className="mt-1 text-[10px] leading-4 text-slate-400">Learned from each VLAN on the switch. Collected approximately every 15 minutes.</p>
+                {macError ? (
+                  <div className="chart-empty">Unable to load MAC addresses: {macError}</div>
+                ) : macs === null ? (
                   <div className="chart-empty">Loading MAC addresses…</div>
                 ) : macs.length === 0 ? (
                   <div className="chart-empty">No MAC addresses seen on this port.</div>
@@ -794,7 +760,7 @@ export default function Monitoring({ token, onExpired, request }) {
                     </thead>
                     <tbody className="divide-y divide-slate-800">
                       {macs.map((entry) => (
-                        <tr key={entry.mac}>
+                        <tr key={`${entry.mac}-${entry.vlan}`}>
                           <td className="py-1.5 pr-3 font-mono">{entry.mac}</td>
                           <td className="py-1.5 pr-3">{entry.device_name ?? "—"}</td>
                           <td className="py-1.5 pr-3">{entry.vlan ?? "—"}</td>

@@ -50,6 +50,7 @@ pub fn router(state: AppState, web_root: PathBuf) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/devices", get(monitoring::list_devices))
         .route("/api/devices/:id", get(monitoring::device_detail))
+        .route("/api/devices/:id/port-states", get(monitoring::port_states))
         .route("/api/devices/:id/inventory-refresh", post(monitoring::request_inventory_refresh))
         .route("/api/metrics/traffic", get(monitoring::traffic))
         .route("/api/metrics/interface-health", get(monitoring::interface_health))

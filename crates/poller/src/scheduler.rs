@@ -1,6 +1,6 @@
 //! Discover enabled devices and supervise their polling tasks.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use netwatch_core::model::Device;
@@ -40,6 +40,7 @@ pub async fn run(
     let mut icmp_active = HashSet::new();
     let mut mac_tasks: JoinSet<i64> = JoinSet::new();
     let mut mac_active = HashSet::new();
+    let mut device_limits = HashMap::<i64, Arc<Semaphore>>::new();
     let icmp_limit = Arc::new(Semaphore::new(4));
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
 
@@ -50,6 +51,7 @@ pub async fn run(
                 match result {
                     Ok((id, result)) => {
                         active.remove(&id);
+                        if !mac_active.contains(&id) { device_limits.remove(&id); }
                         if let Err(e) = result {
                             error!(device_id = id, error = %e, "device task failed");
                         }
@@ -72,7 +74,10 @@ pub async fn run(
             }
             Some(result) = mac_tasks.join_next(), if !mac_tasks.is_empty() => {
                 match result {
-                    Ok(id) => { mac_active.remove(&id); }
+                    Ok(id) => {
+                        mac_active.remove(&id);
+                        if !active.contains(&id) { device_limits.remove(&id); }
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -98,19 +103,26 @@ pub async fn run(
                             drop(permit);
                             match result {
                                 Ok((profile, client)) => {
-                                    let client = Arc::new(LimitedSnmpClient::new(client, limit.clone()));
+                                    let device_limit = device_limits.entry(device.id)
+                                        .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                                        .clone();
+                                    let client = Arc::new(LimitedSnmpClient::new(
+                                        Arc::new(LimitedSnmpClient::new(client, limit.clone())),
+                                        device_limit.clone(),
+                                    ));
                                     let id = device.id;
                                     let p = pool.clone();
                                     let ids = metric_ids.clone();
                                     let rx = shutdown.clone();
                                     active.insert(id);
-                                    if mac_active.insert(id) {
+                                    if !fake_mode && mac_active.insert(id) {
                                         let mac_rx = shutdown.clone();
                                         let mac_pool = pool.clone();
                                         let mac_ip = device.mgmt_ip.clone();
                                         let mac_key = key.clone();
+                                        let mac_limit = limit.clone();
                                         mac_tasks.spawn(async move {
-                                            crate::macs::run(mac_pool, id, mac_ip, mac_key, mac_rx).await;
+                                            crate::macs::run(mac_pool, id, mac_ip, mac_key, mac_limit, device_limit, mac_rx).await;
                                             id
                                         });
                                     }

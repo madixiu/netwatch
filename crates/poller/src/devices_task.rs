@@ -358,7 +358,7 @@ pub async fn run(
     let mut next_fast_at = start;
     let mut next_traffic_at = start;
     let mut next_detail_at = start;
-    let mut inventory_pending = true;
+    let mut next_inventory_at = start;
     let mut next_hardware_at = start;
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -379,7 +379,7 @@ pub async fn run(
             }
             _ = ticker.tick() => {
                 let now = tokio::time::Instant::now();
-                if next_fast_at <= now || next_traffic_at <= now || next_detail_at <= now || inventory_pending {
+                if next_fast_at <= now || next_traffic_at <= now || next_detail_at <= now || next_inventory_at <= now {
                     let row: Option<(bool, bool)> = match sqlx::query_as(
                         "SELECT enabled, inventory_refresh_requested FROM devices WHERE id = $1",
                     )
@@ -391,7 +391,7 @@ pub async fn run(
                         }
                     };
                     if let Some((true, true)) = row {
-                        inventory_pending = true;
+                        next_inventory_at = tokio::time::Instant::now();
                         if let Err(e) = sqlx::query("UPDATE devices SET inventory_refresh_requested = false WHERE id = $1")
                             .bind(device.id).execute(&pool).await {
                             warn!(device = %device.name, error = %e, "failed to acknowledge inventory refresh; preserving buffered samples and retrying");
@@ -411,7 +411,7 @@ pub async fn run(
                     if next_fast_at <= now { due.push(Group::Fast); }
                     if next_traffic_at <= now { due.push(Group::Traffic); }
                     if next_detail_at <= now { due.push(Group::Detail); }
-                    if inventory_pending { due.push(Group::Inventory); }
+                    if next_inventory_at <= now { due.push(Group::Inventory); }
                     if due.contains(&Group::Inventory) {
                         let discovered = async {
                             let snapshot = crate::interfaces::discover(client.as_ref()).await?;
@@ -423,10 +423,11 @@ pub async fn run(
                                 state.counters.retain_interfaces(&ids.values().copied().collect());
                                 state.interfaces = snapshot;
                                 state.interface_ids = ids;
-                                inventory_pending = false;
+                                next_inventory_at = tokio::time::Instant::now() + Duration::from_secs(300);
                             }
                             Err(e) => {
                                 warn!(device = %device.name, error = %e, "interface discovery failed; retrying on the next minute");
+                                next_inventory_at = tokio::time::Instant::now() + Duration::from_secs(60);
                             }
                         }
 

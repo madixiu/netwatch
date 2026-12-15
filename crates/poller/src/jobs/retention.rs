@@ -7,6 +7,22 @@ use tracing::{info, warn};
 
 pub const RAW_RETENTION_DAYS: i32 = 14; // review §14 open decision
 
+async fn prune_history(pool: &PgPool) -> Result<(), sqlx::Error> {
+    for query in [
+        "DELETE FROM poll_status WHERE ctid IN
+         (SELECT ctid FROM poll_status WHERE ts < now() - interval '90 days' ORDER BY ts LIMIT 10000)",
+        "DELETE FROM rollup_1d WHERE ctid IN
+         (SELECT ctid FROM rollup_1d WHERE bucket < now() - interval '400 days' ORDER BY bucket LIMIT 10000)",
+    ] {
+        for _ in 0..10 {
+            if sqlx::query(query).execute(pool).await?.rows_affected() < 10_000 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn prune(pool: &PgPool) -> Result<Option<i32>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let watermark: Option<DateTime<Utc>> = sqlx::query_scalar(
@@ -67,12 +83,18 @@ async fn prune(pool: &PgPool) -> Result<Option<i32>, sqlx::Error> {
 }
 
 pub async fn run(pool: PgPool, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-    // Nightly at ~03:00 — simple 24h tick; phase 1 doesn't need wall-clock scheduling.
     let mut ticker = tokio::time::interval(Duration::from_secs(24 * 3600));
     ticker.tick().await;
+    let mut history_ticker = tokio::time::interval(Duration::from_secs(300));
+    history_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
+            _ = history_ticker.tick() => {
+                if let Err(e) = prune_history(&pool).await {
+                    warn!(error = %e, "poll status or daily rollup retention failed");
+                }
+            }
             _ = ticker.tick() => {
                 match prune(&pool).await {
                     Ok(Some(n)) => info!(dropped = n, "retention pass"),
@@ -88,6 +110,45 @@ pub async fn run(pool: PgPool, mut shutdown: watch::Receiver<bool>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn history_retention_keeps_recent_records() {
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        sqlx::migrate!("../db/migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO poll_status (device_id, ts, ok, status)
+             VALUES (987654, now() - interval '91 days', true, 'ok'),
+                    (987654, now() - interval '89 days', true, 'ok')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO rollup_1d (device_id, metric_id, bucket, min, max, avg, last, count, sum_value, mapping_verified)
+             VALUES (987654, 1, now() - interval '401 days', 1, 1, 1, 1, 1, 1, true),
+                    (987654, 1, now() - interval '399 days', 1, 1, 1, 1, 1, 1, true)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        prune_history(&pool).await.unwrap();
+        for table in ["poll_status", "rollup_1d"] {
+            let count: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM {table} WHERE device_id = 987654"
+            ))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            sqlx::query(&format!("DELETE FROM {table} WHERE device_id = 987654"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL database"]
