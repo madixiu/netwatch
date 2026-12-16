@@ -87,6 +87,13 @@ also mean authentication failure.
 Probe history is retained for 90 days; the dashboard shows the latest result
 and marks old results stale.
 
+For repeated SNMP failures, inspect the poller journal for `sysUpTime request
+failed` and its underlying error before restarting. A growing number of UDP
+sockets or file descriptors can indicate resource exhaustion; compare
+`ls /proc/$(systemctl show -p MainPID --value netwatch-poller)/fd | wc -l`
+over time. SNMP sessions release their UDP sockets when closed. A restart may
+temporarily release resources but does not establish the cause of the failure.
+
 MAC addresses are collected approximately every 15 minutes. Cisco VLAN
 contexts require SNMP access to each VLAN; Q-BRIDGE discovery also requires
 access to the VLAN-to-forwarding-database mapping and bridge-port tables.

@@ -8,7 +8,7 @@ use futures::StreamExt;
 use netwatch_core::{model::SnmpCredentials, oid::Oid, snmp_value::SnmpValue};
 
 use crate::{
-    client::{V3Config, DEFAULT_TIMEOUT},
+    client::{ManagedTransport, V3Config, DEFAULT_TIMEOUT},
     convert::{from_async_snmp_oid, from_async_snmp_value, to_async_snmp_oid},
     ops::MAX_WALK_ENTRIES,
     SnmpClient, SnmpError, VarBind,
@@ -16,12 +16,14 @@ use crate::{
 
 pub struct AsyncSnmpSession {
     inner: Arc<Client>,
+    _transport: ManagedTransport,
 }
 
 impl AsyncSnmpSession {
-    pub fn new(client: Client) -> Self {
+    fn new((client, transport): (Client, ManagedTransport)) -> Self {
         Self {
             inner: Arc::new(client),
+            _transport: transport,
         }
     }
 
@@ -208,6 +210,8 @@ impl SnmpClient for MockSnmpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netwatch_core::model::{AuthProtocol, PrivProtocol};
+    use std::time::Duration;
 
     #[test]
     fn preserves_authentication_failure() {
@@ -218,5 +222,70 @@ mod tests {
             map_request_error(&error),
             SnmpError::Authentication
         ));
+    }
+
+    async fn assert_socket_released(session: AsyncSnmpSession) {
+        let addr = session._transport.local_addr();
+        assert!(std::net::UdpSocket::bind(addr).is_err());
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if std::net::UdpSocket::bind(addr).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SNMP receiver did not release its UDP socket");
+    }
+
+    #[tokio::test]
+    async fn dropping_v2_and_v3_sessions_releases_sockets() {
+        let v2 = AsyncSnmpSession::open_v2c("127.0.0.1:161", "public")
+            .await
+            .unwrap();
+        assert_socket_released(v2).await;
+
+        let v3 = crate::client::build_v3(
+            "127.0.0.1:161",
+            V3Config {
+                username: "test",
+                auth_protocol: AuthProtocol::Sha1,
+                auth_secret: b"test-auth-password",
+                priv_protocol: PrivProtocol::Aes128,
+                priv_secret: b"test-priv-password",
+                context_name: Some("vlan-1"),
+            },
+            DEFAULT_TIMEOUT,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_socket_released(AsyncSnmpSession::new(v3)).await;
+    }
+
+    #[tokio::test]
+    async fn managed_session_can_get_uptime() {
+        use async_snmp::{message::CommunityMessage, pdu::PduType, value::Value};
+        use tokio::net::UdpSocket;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let mut message = CommunityMessage::decode(buf[..len].to_vec().into()).unwrap();
+            message.pdu.pdu_type = PduType::Response;
+            message.pdu.varbinds[0].value = Value::TimeTicks(123);
+            socket.send_to(&message.encode(), peer).await.unwrap();
+        });
+        let session = AsyncSnmpSession::open_v2c(&address.to_string(), "public")
+            .await
+            .unwrap();
+        let oid = Oid::parse("1.3.6.1.2.1.1.3.0").unwrap();
+        assert_eq!(session.get(&oid).await.unwrap(), (oid, SnmpValue::TimeTicks(123)));
+        responder.await.unwrap();
+        assert_socket_released(session).await;
     }
 }

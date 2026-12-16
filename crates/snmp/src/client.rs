@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use async_snmp::transport::UdpTransport;
 use async_snmp::v3::{AuthProtocol, PrivProtocol};
 use async_snmp::{Auth, Client, Retry};
 use netwatch_core::model::{AuthProtocol as CoreAuth, PrivProtocol as CorePriv};
@@ -14,22 +15,46 @@ use crate::SnmpError;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(crate) struct ManagedTransport(UdpTransport);
+
+impl ManagedTransport {
+    async fn bind() -> Result<Self, SnmpError> {
+        UdpTransport::bind("[::]:0")
+            .await
+            .map(Self)
+            .map_err(|e| SnmpError::Build(e.to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> std::net::SocketAddr {
+        self.0.local_addr()
+    }
+}
+
+impl Drop for ManagedTransport {
+    fn drop(&mut self) {
+        // The library's receiver task retains the socket until explicitly stopped.
+        self.0.shutdown();
+    }
+}
+
 pub async fn build_v2c(
     addr: &str,
     community: &str,
     timeout: Duration,
     single_attempt: bool,
-) -> Result<Client, SnmpError> {
+) -> Result<(Client, ManagedTransport), SnmpError> {
     let builder = Client::builder(addr, Auth::v2c(community)).timeout(timeout);
     let builder = if single_attempt {
         builder.retry(Retry::none())
     } else {
         builder
     };
-    builder
-        .connect()
-        .await
-        .map_err(|e| SnmpError::Build(e.to_string()))
+    let transport = ManagedTransport::bind().await?;
+    let client = builder
+        .build_with(&transport.0)
+        .map_err(|e| SnmpError::Build(e.to_string()))?;
+    Ok((client, transport))
 }
 
 pub struct V3Config<'a> {
@@ -46,7 +71,7 @@ pub async fn build_v3(
     cfg: V3Config<'_>,
     timeout: Duration,
     single_attempt: bool,
-) -> Result<Client, SnmpError> {
+) -> Result<(Client, ManagedTransport), SnmpError> {
     let mut usm = Auth::usm(cfg.username)
         .auth(to_asn_auth(cfg.auth_protocol), secret_str(cfg.auth_secret)?)
         .privacy(to_asn_priv(cfg.priv_protocol), secret_str(cfg.priv_secret)?);
@@ -60,10 +85,11 @@ pub async fn build_v3(
     } else {
         builder
     };
-    builder
-        .connect()
-        .await
-        .map_err(|e| SnmpError::Build(e.to_string()))
+    let transport = ManagedTransport::bind().await?;
+    let client = builder
+        .build_with(&transport.0)
+        .map_err(|e| SnmpError::Build(e.to_string()))?;
+    Ok((client, transport))
 }
 
 fn secret_str(bytes: &[u8]) -> Result<String, SnmpError> {
