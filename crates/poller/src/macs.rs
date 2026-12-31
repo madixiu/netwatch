@@ -155,7 +155,8 @@ async fn collect_once(
     vlans.sort_unstable();
     vlans.dedup();
     if vlans.is_empty() {
-        bail!("switch reports no VLANs; keeping existing MAC rows");
+        warn!(device_id, "no VLANs discovered via vmVlan/static VLAN/Q-BRIDGE; using VLAN 1 fallback for MAC learning");
+        vlans.push(1);
     }
 
     let if_to_id: HashMap<u32, i64> = sqlx::query_as::<_, (i64, i32)>(
