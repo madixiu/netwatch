@@ -765,13 +765,13 @@ export default function Monitoring({ token, onExpired, request }) {
                     </thead>
                     <tbody className="divide-y divide-slate-800">
                       {macs.map((entry) => (
-                        <tr key={`${entry.mac}-${entry.vlan}`}>
+                        <tr key={`${entry.mac}-${entry.vlan}`} className={selectedInterface && portStates[selectedInterface.id]?.trunk === 1 && !entry.device_name ? "opacity-50" : ""}>
                           <td className="py-1.5 pr-3 font-mono">{entry.mac}</td>
                           <td className="py-1.5 pr-3">{entry.device_name ?? "—"}</td>
                           <td className="py-1.5 pr-3">{entry.vlan ?? "—"}</td>
                           <td className="py-1.5 text-slate-400">{new Date(entry.last_seen).toLocaleString()}</td>
                         </tr>
-                      ))}
+                      ))}}
                     </tbody>
                   </table>
                 )}
