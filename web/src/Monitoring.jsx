@@ -741,6 +741,11 @@ export default function Monitoring({ token, onExpired, request }) {
               <section className="card">
                 <p className="eyebrow">MAC addresses</p>
                 <h2 className="mt-2 text-sm font-semibold">Devices seen on this port</h2>
+                {selectedInterface && portStates[selectedInterface.id]?.trunk === 1 && (
+                  <div className="mt-2 rounded border border-amber-800 bg-amber-950/50 px-3 py-2 text-xs text-amber-200">
+                    <strong>⚠️ Trunk Port:</strong> This MAC table shows all devices learned on this trunk, including devices not directly connected. Only MACs with known device names are confirmed to be in your monitored infrastructure.
+                  </div>
+                )}
                 <p className="mt-1 text-[10px] leading-4 text-slate-400">Learned from each VLAN on the switch. Collected approximately every 15 minutes.</p>
                 {macError ? (
                   <div className="chart-empty">Unable to load MAC addresses: {macError}</div>
